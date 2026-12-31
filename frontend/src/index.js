@@ -10,7 +10,9 @@ function ServiceStatus() {
     let active = true;
     async function refresh() {
       try {
-        const base = window.location.port === "8000" ? window.location.origin : "http://localhost:8000";
+        const base = process.env.REACT_APP_API_URL || (
+          window.location.port === "8000" ? window.location.origin : "http://localhost:8000"
+        );
         const response = await fetch(`${base}/health`, { signal: AbortSignal.timeout(8000) });
         if (!response.ok) throw new Error();
         const data = await response.json();
