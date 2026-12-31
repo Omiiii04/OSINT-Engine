@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     postgres_host:     str = "localhost"
     postgres_port:     int = 5432
     database_url: str = "postgresql://omii:omii00@localhost:5432/osint_verify"
+    # Supabase requires TLS for hosted PostgreSQL connections.
+    database_ssl: bool = False
     # Note: if you change POSTGRES_DB in .env, also update DATABASE_URL accordingly.
 
     # ── Redis ─────────────────────────────────────────────────────────────────
@@ -118,6 +120,9 @@ class Settings(BaseSettings):
     http_request_timeout_seconds: int = 8
     gather_timeout_seconds:       int = 20
     freeze_credibility:           bool = False
+
+    # Comma-separated public frontend origins allowed by CORS.
+    cors_allowed_origins: str = ""
 
     # ── App ───────────────────────────────────────────────────────────────────
     secret_key:    str  = "change-me"

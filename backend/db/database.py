@@ -36,6 +36,7 @@ async def get_pool() -> asyncpg.Pool:
                 min_size=1,
                 max_size=10,
                 command_timeout=30,
+                ssl="require" if settings.database_ssl else None,
                 init=_register_vector_codec,
             )
     return _pool

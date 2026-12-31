@@ -23,24 +23,23 @@ from config import settings
 logger = logging.getLogger(__name__)
 
 
-def _sigmoid(x: float, scale: float = 10.0) -> float:
-    """Sigmoid scaled between 0.5 and 0.95."""
-    return 1 / (1 + math.exp(-scale * (x - 0.5)))
-
-
 def compute_confidence(agg: AggregationResult) -> float:
+    """Return a bounded evidence-strength score, not a calibrated probability.
+
+    Credibility and stance agreement are the primary signals. Independent
+    domain diversity and evidence quantity contribute smaller capped terms.
+    Calibration requires a labelled, held-out dataset and is intentionally
+    not claimed by this deterministic heuristic.
     """
-    Calibrated confidence (0.0–0.95).
-    50% avg credibility + 30% agreement + 20% evidence quantity (cap 10).
-    """
-    n = max(agg.evidence_count, 1)
-    raw = (
-        0.50 * agg.avg_credibility
-        + 0.30 * agg.agreement
-        + 0.20 * min(1.0, n / 10)
+    evidence_quantity = min(1.0, max(0, agg.evidence_count) / 10.0)
+    domain_diversity = min(1.0, max(0, agg.independent_domains) / 4.0)
+    score = (
+        0.40 * max(0.0, min(1.0, agg.avg_credibility))
+        + 0.35 * max(0.0, min(1.0, agg.agreement))
+        + 0.15 * domain_diversity
+        + 0.10 * evidence_quantity
     )
-    sig = _sigmoid(raw, scale=settings.confidence_sigmoid_scale)
-    return round(min(sig, 0.95), 3)
+    return round(max(0.0, min(0.95, score)), 3)
 
 
 def compute_verdict(
@@ -160,6 +159,7 @@ def compute_verdict(
         "early_exit_reason": agg.early_exit_reason,
         "confidence_raw": raw_confidence,
         "confidence_final": confidence,
+        "confidence_semantics": "heuristic_evidence_strength_not_calibrated_probability",
         # FIX: these were referenced in tests but never populated
         "independent_domains": agg.independent_domains,
         "opinionated_domains": agg.opinionated_domains,

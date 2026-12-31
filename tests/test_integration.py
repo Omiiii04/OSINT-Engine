@@ -109,6 +109,11 @@ def test_verification_uses_claim_dates_in_real_entry_points(monkeypatch, isolate
     monkeypatch.setattr("pipeline.embedder.embed", lambda text: np.array([0.1]))
     monkeypatch.setattr("pipeline.embedder.rank_evidence", lambda emb, items: items)
     monkeypatch.setattr("pipeline.stance.classify_stance_bulk", lambda items, claim: items)
+
+    async def preserve_annotated_stances(items, claim):
+        return items
+
+    monkeypatch.setattr("pipeline.stance.classify_stance_bulk_async", preserve_annotated_stances)
     monkeypatch.setattr("services.llm_service.generate_explanation", AsyncMock(return_value=("Test", "template")))
     claim = "This happened in 2025."
     job = tasks._run_full_pipeline("job", claim, "general") if worker else main._sync_pipeline(claim, "general")
