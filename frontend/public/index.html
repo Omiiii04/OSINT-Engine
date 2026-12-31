@@ -1841,7 +1841,7 @@
 // localhost:8000 because we do NOT use relative URLs.
 const configuredApiUrl = '%REACT_APP_API_URL%'.trim();
 const BACKEND_URL = configuredApiUrl && !configuredApiUrl.startsWith('%REACT_APP_')
-  ? configuredApiUrl.replace(/\\/+$/, '')
+  ? configuredApiUrl.replace(/\/+$/, '')
   : (location.port === '8000' ? location.origin : 'http://localhost:8000');
 
 function escapeHtml(value) {
