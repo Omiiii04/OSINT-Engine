@@ -142,7 +142,7 @@ _configured_origins = [
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_local_origins + _configured_origins,
-    allow_origin_regex=r"http://(localhost|127\\.0\\.0\\.1)(:\\d+)?",
+    allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_credentials=False,           # FIX: must be False when allow_origins includes "*"-style
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
     allow_headers=[
