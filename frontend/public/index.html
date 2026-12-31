@@ -1839,7 +1839,10 @@
 // FIX: Backend URL — update this if your backend runs on a different port.
 // When opening index.html directly as file:// the browser still reaches
 // localhost:8000 because we do NOT use relative URLs.
-const BACKEND_URL = location.port === '8000' ? location.origin : 'http://localhost:8000';
+const configuredApiUrl = '%REACT_APP_API_URL%'.trim();
+const BACKEND_URL = configuredApiUrl && !configuredApiUrl.startsWith('%REACT_APP_')
+  ? configuredApiUrl.replace(/\\/+$/, '')
+  : (location.port === '8000' ? location.origin : 'http://localhost:8000');
 
 function escapeHtml(value) {
   const node = document.createElement('span');
