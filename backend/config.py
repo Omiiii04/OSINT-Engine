@@ -121,6 +121,9 @@ class Settings(BaseSettings):
     gather_timeout_seconds:       int = 20
     freeze_credibility:           bool = False
 
+    # Comma-separated public frontend origins allowed by CORS.
+    cors_allowed_origins: str = ""
+
     # ── App ───────────────────────────────────────────────────────────────────
     secret_key:    str  = "change-me"
     offline_mode:  bool = False
