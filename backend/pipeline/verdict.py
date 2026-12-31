@@ -159,6 +159,7 @@ def compute_verdict(
         "early_exit_reason": agg.early_exit_reason,
         "confidence_raw": raw_confidence,
         "confidence_final": confidence,
+        "confidence_semantics": "heuristic_evidence_strength_not_calibrated_probability",
         # FIX: these were referenced in tests but never populated
         "independent_domains": agg.independent_domains,
         "opinionated_domains": agg.opinionated_domains,
