@@ -125,20 +125,24 @@ app = FastAPI(
 # ── FIX 1: CORS — explicit origins covering all dev/prod scenarios ────────────
 # allow_origins=["*"] conflicts with allow_credentials=True in some browsers.
 
+_local_origins = [
+    "http://localhost:3000",
+    "http://localhost:3001",
+    "http://localhost:5173",
+    "http://127.0.0.1:3000",
+    "http://127.0.0.1:3001",
+    "http://127.0.0.1:5173",
+]
+_configured_origins = [
+    origin.strip()
+    for origin in getattr(settings, "cors_allowed_origins", "").split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",       # React dev server (default CRA port)
-        "http://localhost:3001",       # alternate React port
-        "http://localhost:5173",       # Vite dev server
-        "http://127.0.0.1:3000",
-        "http://127.0.0.1:3001",
-        "http://127.0.0.1:5173",
-        "http://localhost:8080",       # serve / nginx dev
-        "http://127.0.0.1:8080",
-        "null",                        # file:// origin (index.html opened directly)
-    ],
-    allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?",
+    allow_origins=_local_origins + _configured_origins,
+    allow_origin_regex=r"http://(localhost|127\\.0\\.0\\.1)(:\\d+)?",
     allow_credentials=False,           # FIX: must be False when allow_origins includes "*"-style
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
     allow_headers=[
@@ -626,36 +630,34 @@ async def verify_compat(body: VerifyRequestCompat):
     return report
 
 
+@app.get("/health/live")
+async def health_live():
+    """Liveness probe: process is running; no external dependency required."""
+    return {"status": "alive", "version": "5.2.0"}
+
+
 @app.get("/health")
 async def health():
-    """Health check — used by frontend and load balancers."""
+    """Dependency-aware readiness probe for hosted deployments."""
     from cache.redis_client import redis_ping
     from db.database import db_ping
 
-    redis_ok = False
-    db_ok = False
-
-    try:
-        redis_ok = await redis_ping()
-    except Exception:
-        pass
     try:
         db_ok = await db_ping()
     except Exception:
-        pass
-
-    # Check BART is loaded
+        db_ok = False
     try:
-        from pipeline.stance import _classifier
-        bart_ok = bool(_classifier)
+        redis_ok = await redis_ping()
     except Exception:
-        bart_ok = False
+        redis_ok = False
 
+    # Redis is optional for synchronous /verify deployments. Database is not.
+    ready = db_ok
     return {
-        "status": "ok",
+        "status": "ok" if ready else "degraded",
+        "ready": ready,
         "version": "5.2.0",
-        "message": "OSINT Engine is running",
-        "models_loaded": bart_ok,
+        "message": "OSINT Engine is ready" if ready else "Database is unavailable",
         "redis": redis_ok,
         "db": db_ok,
         "offline_mode": settings.offline_mode,
