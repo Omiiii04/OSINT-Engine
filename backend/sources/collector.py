@@ -16,6 +16,7 @@ FIX LOG:
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import re
 import urllib.parse
@@ -94,20 +95,23 @@ async def collect_evidence_stage(
 
     max_r = max_per_source or settings.evidence_max_articles
 
+    def invoke(source):
+        # Keep adapters and test doubles compatible when they do not accept
+        # the optional shared HTTP client argument.
+        try:
+            parameters = inspect.signature(source).parameters.values()
+            accepts_client = any(
+                parameter.name == "client" or parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters
+            )
+        except (TypeError, ValueError):
+            accepts_client = False
+        return source(claim, max_r, client=client) if accepts_client else source(claim, max_r)
+
     if stage == 1:
-        tasks = [
-            _wikipedia(claim, max_r, client=client),
-            _googlenews(claim, max_r, client=client),
-            _factcheck(claim, max_r, client=client),
-            _newsapi(claim, max_r, client=client),
-        ]
+        tasks = [invoke(source) for source in (_wikipedia, _googlenews, _factcheck, _newsapi)]
     else:
-        tasks = [
-            _gdelt(claim, max_r, client=client),
-            _duckduckgo(claim, max_r, client=client),
-            _reddit(claim, max_r, client=client),
-            _serpapi(claim, max_r, client=client),
-        ]
+        tasks = [invoke(source) for source in (_gdelt, _duckduckgo, _reddit, _serpapi)]
 
     return await _gather_sources(tasks)
 
