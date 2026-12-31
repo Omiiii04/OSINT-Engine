@@ -54,6 +54,23 @@ class CircuitBreaker:
     def is_open(self) -> bool:
         return self.state == CBState.OPEN
 
+    def record_success(self) -> None:
+        if self._state == CBState.HALF_OPEN:
+            logger.info(f"[CB:{self.name}] Probe succeeded — CLOSED")
+        self._state = CBState.CLOSED
+        self._failure_count = 0
+        self._last_failure_time = None
+
+    def record_failure(self) -> None:
+        self._failure_count += 1
+        self._last_failure_time = time.monotonic()
+        logger.warning(
+            f"[CB:{self.name}] Failure {self._failure_count}/{self.fail_max}"
+        )
+        if self._failure_count >= self.fail_max:
+            self._state = CBState.OPEN
+            logger.error(f"[CB:{self.name}] OPEN — too many failures")
+
     async def __aenter__(self):
         async with self._lock:
             if self.state == CBState.OPEN:

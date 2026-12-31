@@ -1,0 +1,8 @@
+# Optional local model stack. This downloads large packages and model weights.
+# Install only when local NLI, embeddings, spaCy or OCR are needed.
+-r requirements.txt
+spacy>=3.7.0
+transformers>=4.40.0
+sentence-transformers>=2.7.0
+torch>=2.2.0
+easyocr>=1.7.0

@@ -3,11 +3,10 @@ backend/services/llm_service.py
 ---------------------------------
 Unified LLM wrapper with:
   - Primary: LM Studio (local, OpenAI-compatible)
-  - Fallback: Gemini 3 Flash Preview via google-genai SDK
+  - Fallback: OpenRouter free-model router (OpenAI-compatible)
   - Final fallback: Template strings (always succeeds)
   - Circuit breaker on each provider
 """
-import asyncio
 import logging
 import re
 import time
@@ -112,39 +111,162 @@ async def _call_lm_studio(prompt: str, system: str, max_tokens: int = 200) -> st
             )
             resp.raise_for_status()
             result = resp.json()
-            return result["choices"][0]["message"]["content"].strip()
+            return _completion_text(result)
 
 
-# ── Gemini call ───────────────────────────────────────────────────────────────
+def _openrouter_models() -> list[str]:
+    """Primary OpenRouter model followed by any configured backup models."""
+    models = [settings.openrouter_model.strip()] if settings.openrouter_model.strip() else ["openrouter/free"]
+    extras = [
+        m.strip()
+        for m in (settings.openrouter_fallback_models or "").split(",")
+        if m.strip()
+    ]
+    for m in extras:
+        if m not in models:
+            models.append(m)
+    return models
 
-async def _call_gemini(prompt: str, max_tokens: int = 200) -> str:
-    """Call Gemini 3 Flash Preview via google-genai SDK."""
-    if not settings.gemini_api_key:
-        raise ValueError("GEMINI_API_KEY not set")
+
+# ── OpenRouter call ───────────────────────────────────────────────────────────
+
+async def _call_openrouter(
+    prompt: str,
+    system: str,
+    max_tokens: Optional[int] = None,
+    timeout: Optional[float] = None,
+    json_mode: bool = False,
+) -> str:
+    """Call OpenRouter using its free-model router (and optional fallbacks)."""
+    if not settings.openrouter_api_key:
+        raise ValueError("OPENROUTER_API_KEY not set")
 
     breaker = get_breaker(
-        "gemini",
+        "openrouter",
         fail_max=settings.circuit_breaker_fail_max,
         reset_timeout=settings.circuit_breaker_reset_seconds,
     )
 
+    tokens = max(max_tokens or settings.llm_max_tokens, 200)
+    req_timeout = timeout or settings.lm_studio_timeout
+
     async with breaker:
-        from google import genai
-        from google.genai import types
+        import httpx
 
-        logger.info(f"[LLM] Calling Gemini: {settings.gemini_model}")
+        last_err: Optional[Exception] = None
+        for model in _openrouter_models():
+            logger.info("[LLM] Calling OpenRouter model: %s (max_tokens=%d)", model, tokens)
+            payload = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": 0.0,
+                "max_tokens": tokens,
+                # Hide internal reasoning tokens so reasoning models return clean final text
+                "reasoning": {"exclude": True},
+            }
+            if json_mode:
+                payload["response_format"] = {"type": "json_object"}
 
-        client = genai.Client(api_key=settings.gemini_api_key)
-        response = await asyncio.to_thread(
-            client.models.generate_content,
-            model=settings.gemini_model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                max_output_tokens=max_tokens,
-                temperature=0.0,
-            ),
+            try:
+                async with httpx.AsyncClient(timeout=req_timeout) as client:
+                    response = await client.post(
+                        "https://openrouter.ai/api/v1/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {settings.openrouter_api_key}",
+                            "Content-Type": "application/json",
+                            "X-Title": "OSINT-Engine",
+                        },
+                        json=payload,
+                    )
+                    # Some free models reject response_format=json_object with HTTP 400
+                    if json_mode and response.status_code == 400:
+                        payload.pop("response_format", None)
+                        response = await client.post(
+                            "https://openrouter.ai/api/v1/chat/completions",
+                            headers={
+                                "Authorization": f"Bearer {settings.openrouter_api_key}",
+                                "Content-Type": "application/json",
+                                "X-Title": "OSINT-Engine",
+                            },
+                            json=payload,
+                        )
+                    response.raise_for_status()
+                    result = response.json()
+                    return _completion_text(result)
+            except Exception as exc:
+                last_err = exc
+                logger.warning("[LLM] OpenRouter model %s failed: %s", model, exc)
+
+        if last_err is not None:
+            raise last_err
+        raise ValueError("No OpenRouter models configured")
+
+
+def _completion_text(result: dict) -> str:
+    """Validate provider output before callers clean or persist it."""
+    try:
+        choice = result["choices"][0]
+        message = choice["message"]
+        content = message.get("content")
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError("LLM response did not contain a message") from exc
+    if isinstance(content, list):
+        content = "".join(
+            part.get("text", "") for part in content if isinstance(part, dict)
         )
-        return response.text.strip()
+    if not isinstance(content, str) or not content.strip():
+        finish = choice.get("finish_reason", "unknown")
+        usage = result.get("usage") or {}
+        details = usage.get("completion_tokens_details") or {}
+        reasoning_tokens = details.get("reasoning_tokens", 0)
+        raise ValueError(
+            f"LLM response message was empty (finish_reason={finish}, "
+            f"reasoning_tokens={reasoning_tokens})"
+        )
+    return content.strip()
+
+
+async def complete_text(
+    prompt: str,
+    system: str,
+    max_tokens: Optional[int] = None,
+    timeout: Optional[float] = None,
+    json_mode: bool = False,
+) -> tuple[str, str]:
+    """
+    Shared LLM call helper used by explanation and batched stance classification.
+    Returns (raw_text, provider_name). Raises if all enabled providers fail.
+    """
+    tokens = max_tokens or settings.llm_max_tokens
+    last_err: Optional[Exception] = None
+
+    if settings.lm_studio_enabled:
+        try:
+            raw = await _call_lm_studio(prompt, system, max_tokens=tokens)
+            return raw, "lm_studio"
+        except CircuitBreakerOpenError as exc:
+            last_err = exc
+            logger.warning("[LLM] LM Studio circuit OPEN — trying OpenRouter")
+        except Exception as exc:
+            last_err = exc
+            logger.warning("[LLM] LM Studio failed: %s — trying OpenRouter", exc)
+
+    try:
+        raw = await _call_openrouter(
+            prompt, system, max_tokens=tokens, timeout=timeout, json_mode=json_mode
+        )
+        return raw, "openrouter"
+    except CircuitBreakerOpenError as exc:
+        last_err = exc
+        logger.warning("[LLM] OpenRouter circuit OPEN")
+    except Exception as exc:
+        last_err = exc
+        logger.warning("[LLM] OpenRouter failed: %s", exc)
+
+    raise last_err or RuntimeError("No LLM provider available")
 
 
 # ── Public API ────────────────────────────────────────────────────────────────
@@ -208,31 +330,21 @@ STRICT OUTPUT RULES:
         "You output only the requested sentences with zero filler text."
     )
 
-    # ── Try LM Studio first ───────────────────────────────────────────────────
     try:
-        raw = await _call_lm_studio(prompt, system, max_tokens=200)
+        raw, provider = await complete_text(
+            prompt, system, max_tokens=settings.llm_max_tokens
+        )
         text = _clean_llm_output(raw)
         if 20 <= len(text) <= 900:
-            logger.info("[LLM] Explanation from LM Studio ✅")
-            return text, "lm_studio"
-        logger.warning(f"[LLM] LM Studio output out of bounds ({len(text)} chars), trying Gemini")
-    except CircuitBreakerOpenError:
-        logger.warning("[LLM] LM Studio circuit OPEN — trying Gemini")
-    except Exception as e:
-        logger.warning(f"[LLM] LM Studio failed: {e} — trying Gemini")
-
-    # ── Try Gemini ────────────────────────────────────────────────────────────
-    try:
-        raw = await _call_gemini(prompt, max_tokens=200)
-        text = _clean_llm_output(raw)
-        if 20 <= len(text) <= 900:
-            logger.info("[LLM] Explanation from Gemini ✅")
-            return text, "gemini"
-        logger.warning(f"[LLM] Gemini output out of bounds ({len(text)} chars), using template")
-    except CircuitBreakerOpenError:
-        logger.warning("[LLM] Gemini circuit OPEN — using template")
-    except Exception as e:
-        logger.warning(f"[LLM] Gemini failed: {e} — using template")
+            logger.info("[LLM] Explanation from %s ✅", provider)
+            return text, provider
+        logger.warning(
+            "[LLM] %s output out of bounds (%d chars), using template",
+            provider,
+            len(text),
+        )
+    except Exception as exc:
+        logger.warning("[LLM] All providers failed (%s) — using template", exc)
 
     # ── Final fallback ────────────────────────────────────────────────────────
     text = FALLBACK_TEMPLATES.get(verdict, FALLBACK_TEMPLATES["UNVERIFIED"])

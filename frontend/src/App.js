@@ -147,7 +147,7 @@ const demoReports = {
     claim_text: 'New study links coffee to longevity',
     explanation:
       'High-credibility scientific sources disagree on this claim. While several observational studies suggest moderate coffee consumption correlates with longevity markers, other peer-reviewed research highlights confounding variables and warns against establishing causality.',
-    llm_provider: 'gemini',
+    llm_provider: 'openrouter',
     processing_ms: 7100,
     cached: false,
     early_exit: false,

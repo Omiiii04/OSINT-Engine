@@ -41,6 +41,18 @@ def _score(claim, embedding, evidence):
     return compute_verdict(aggregate(classified, claim), classified)
 
 
+async def _score_async(claim, embedding, evidence):
+    from pipeline.aggregator import aggregate
+    from pipeline.embedder import rank_evidence
+    from pipeline.stance import classify_stance_bulk_async
+    from pipeline.verdict import compute_verdict
+
+    ranked = await asyncio.to_thread(rank_evidence, embedding, evidence)
+    ranked = ranked[:settings.evidence_max_articles * 3]
+    classified = await classify_stance_bulk_async(ranked, claim)
+    return compute_verdict(aggregate(classified, claim), classified)
+
+
 async def verify(job_id: str | None, claim: str, claim_type: str) -> dict:
     from cache.redis_client import get_cached_result, cache_result
     from db.database import get_pool
@@ -91,7 +103,7 @@ async def verify(job_id: str | None, claim: str, claim_type: str) -> dict:
 
     await stage("scoring", "Ranking evidence and classifying stance", 55)
     embedding = await asyncio.to_thread(embed, claim)
-    verdict, confidence, sources, trace = await asyncio.to_thread(_score, claim, embedding, evidence)
+    verdict, confidence, sources, trace = await _score_async(claim, embedding, evidence)
 
     subclaims = []
     if should_run_subclaims(parsed, verdict, confidence):
@@ -101,7 +113,7 @@ async def verify(job_id: str | None, claim: str, claim_type: str) -> dict:
             sub_verdict, sub_confidence = "UNVERIFIED", 0.0
             if items:
                 sub_embedding = await asyncio.to_thread(embed, text)
-                sub_verdict, sub_confidence, _, _ = await asyncio.to_thread(_score, text, sub_embedding, items)
+                sub_verdict, sub_confidence, _, _ = await _score_async(text, sub_embedding, items)
             subclaims.append({"text": text, "verdict": sub_verdict, "confidence": sub_confidence})
         if len(subclaims) == len(parsed.sub_claims):
             verdict = aggregate_compound_verdicts(subclaims)

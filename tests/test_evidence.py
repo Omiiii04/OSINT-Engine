@@ -77,7 +77,7 @@ def test_offline_collectors_never_query_publishers(monkeypatch):
 
     monkeypatch.setattr(settings, "offline_mode", True)
     monkeypatch.setattr("cache.redis_client.get_cached_result", no_cache)
-    for name in ("wikipedia", "factcheck", "newsapi", "gdelt", "duckduckgo", "reddit", "serpapi"):
+    for name in ("wikipedia", "googlenews", "factcheck", "newsapi", "gdelt", "duckduckgo", "reddit", "serpapi"):
         monkeypatch.setattr(collector, "_" + name, provider)
     asyncio.run(collector.collect_all_evidence("private claim"))
     for stage in (1, 2):
@@ -97,6 +97,7 @@ def test_retrieval_timeout_preserves_completed_sources(monkeypatch):
     monkeypatch.setattr(settings, "offline_mode", False)
     monkeypatch.setattr(settings, "gather_timeout_seconds", 0.02)
     monkeypatch.setattr(collector, "_wikipedia", fast)
+    monkeypatch.setattr(collector, "_googlenews", slow)
     monkeypatch.setattr(collector, "_factcheck", slow)
     monkeypatch.setattr(collector, "_newsapi", slow)
     assert asyncio.run(collector.collect_evidence_stage("claim", 1)) == [item]

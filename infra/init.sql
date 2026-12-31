@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS reports (
     verdict             TEXT        NOT NULL CHECK (verdict IN ('TRUE','FALSE','MISLEADING','CONFLICTING','UNVERIFIED')),
     confidence          FLOAT       NOT NULL CHECK (confidence >= 0 AND confidence <= 1),
     explanation         TEXT        NOT NULL DEFAULT '',
-    llm_provider        TEXT        DEFAULT 'template',   -- lm_studio | gemini | template
+    llm_provider        TEXT        DEFAULT 'template',   -- lm_studio | openrouter | template
     support_ratio       FLOAT       DEFAULT 0.5,
     evidence_count      INT         DEFAULT 0,
     sources             JSONB       DEFAULT '[]',          -- serialised top sources

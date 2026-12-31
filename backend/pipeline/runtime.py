@@ -22,9 +22,17 @@ from typing import Optional
 from pipeline.aggregator import AggregationResult, aggregate
 from pipeline.diversity import dedupe_evidence
 from pipeline.embedder import embed, rank_evidence
-from pipeline.stance import classify_stance_bulk
+from pipeline.stance import classify_stance_bulk, classify_stance_bulk_async
 from pipeline.verdict import compute_verdict
 from sources.collector import build_async_client, collect_evidence_stage   # FIX: now exist
+
+_DEFAULT_CLASSIFY_STANCE = classify_stance_bulk
+
+
+async def _classify(evidence: list, claim: str) -> list:
+    if classify_stance_bulk is _DEFAULT_CLASSIFY_STANCE:
+        return await classify_stance_bulk_async(evidence, claim)
+    return classify_stance_bulk(evidence, claim)
 
 
 STAGE1_CLASSIFY_CAP = 8
@@ -147,7 +155,7 @@ async def run_deterministic_verdict(
             claim, 1, max_per_source=max_per_source, client=client,
         )
         ranked_stage1 = rank_evidence(claim_embedding, stage1_evidence)[:STAGE1_CLASSIFY_CAP]
-        classified_stage1 = classify_stance_bulk(ranked_stage1, claim)
+        classified_stage1 = await _classify(ranked_stage1, claim)
         # FIX: pass claim so aggregator enriches with temporal/diversity/adversarial
         agg_stage1 = aggregate(classified_stage1, claim)
 
@@ -180,7 +188,7 @@ async def run_deterministic_verdict(
 
     combined = dedupe_evidence(stage1_evidence + stage2_evidence)
     ranked = rank_evidence(claim_embedding, combined)[:TOTAL_CLASSIFY_CAP]
-    classified = classify_stance_bulk(ranked, claim)
+    classified = await _classify(ranked, claim)
     # FIX: pass claim
     agg = aggregate(classified, claim)
     verdict, confidence, top_sources, trace = compute_verdict(agg, classified)

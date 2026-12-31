@@ -19,12 +19,18 @@ Compatibility shim (React frontend / no Celery):
 
 import asyncio
 import datetime
+import logging
 import re
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(levelname)s [%(name)s] %(message)s",
+)
 
 from fastapi import FastAPI, HTTPException, WebSocket, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -73,7 +79,7 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[Startup] [WARN] Redis error: {e}")
 
-    if not settings.offline_mode:
+    if not settings.offline_mode and settings.preload_local_models:
         try:
             from pipeline.stance import warmup
             await asyncio.to_thread(warmup)
@@ -641,7 +647,7 @@ async def health():
     # Check BART is loaded
     try:
         from pipeline.stance import _classifier
-        bart_ok = _classifier is not None
+        bart_ok = bool(_classifier)
     except Exception:
         bart_ok = False
 

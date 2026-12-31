@@ -10,6 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import List
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Project root = parent of backend/
@@ -37,18 +38,44 @@ class Settings(BaseSettings):
     # ── Redis ─────────────────────────────────────────────────────────────────
     redis_url: str = "redis://localhost:6379/0"
 
-    # ── LM Studio (Primary LLM) ───────────────────────────────────────────────
+    @field_validator("redis_url", mode="before")
+    @classmethod
+    def normalize_redis_url(cls, value):
+        """Accept a host:port or blank optional value without breaking startup."""
+        if value is None or not str(value).strip():
+            return "redis://localhost:6379/0"
+        value = str(value).strip()
+        if "://" not in value:
+            return f"redis://{value}"
+        return value
+
+    # ── LM Studio (Optional Local LLM — disabled by default for deployment) ──
+    lm_studio_enabled:  bool = False
     lm_studio_base_url: str = "http://localhost:1234/v1"
     lm_studio_model:    str = "local-model"
     lm_studio_timeout:  int = 60
 
-    # ── Cloud LLM Fallback ────────────────────────────────────────────────────
-    gemini_api_key: str = ""
-    gemini_model:   str = "gemini-3-flash-preview"
+    # ── Cloud LLM Fallback (Free Tier) ────────────────────────────────────────
+    openrouter_api_key:         str = ""
+    openrouter_model:           str = "openrouter/free"
+    openrouter_fallback_models: str = ""
+    llm_max_tokens:             int = 800
+    stance_llm_enabled:         bool = True
+
+    # ── Embeddings (384-dim, free tier APIs or lightweight fallback) ──────────
+    # auto = try hf -> gemini -> local sentence_transformers -> hashed
+    embedding_provider:     str = "auto"
+    hf_api_token:           str = ""
+    hf_embedding_model:     str = "sentence-transformers/all-MiniLM-L6-v2"
+    gemini_api_key:         str = ""
+    gemini_embedding_model: str = "gemini-embedding-001"
 
     # ── Data Sources ──────────────────────────────────────────────────────────
     # Wikipedia (no API key — but email REQUIRED by Wikipedia API Terms of Service)
     wikipedia_email: str = "omapar0123@gmail.com"
+
+    # Google News RSS (no key — free, fast, reliable)
+    google_news_rss_enabled: bool = True
 
     # NewsAPI (free tier — 100 req/day)
     news_api_key: str = ""
@@ -95,6 +122,7 @@ class Settings(BaseSettings):
     # ── App ───────────────────────────────────────────────────────────────────
     secret_key:    str  = "change-me"
     offline_mode:  bool = False
+    preload_local_models: bool = False
     cache_ttl_days: int = 7
 
     # ── Celery (derived — not in .env) ────────────────────────────────────────

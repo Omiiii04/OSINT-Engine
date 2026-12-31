@@ -19,6 +19,7 @@ import hashlib
 import logging
 import re
 import urllib.parse
+import xml.etree.ElementTree as ET
 from contextlib import asynccontextmanager
 from typing import List, Optional
 
@@ -27,6 +28,7 @@ import httpx
 from config import settings
 from models import EvidenceItem
 from credibility import get_credibility_score
+from pipeline.claim_parser import build_search_query
 from services.circuit_breaker import get_breaker, CircuitBreakerOpenError
 
 logger = logging.getLogger(__name__)
@@ -94,19 +96,34 @@ async def collect_evidence_stage(
 
     if stage == 1:
         tasks = [
-            _wikipedia(claim, max_r),
-            _factcheck(claim, max_r),
-            _newsapi(claim, max_r),
+            _wikipedia(claim, max_r, client=client),
+            _googlenews(claim, max_r, client=client),
+            _factcheck(claim, max_r, client=client),
+            _newsapi(claim, max_r, client=client),
         ]
     else:
         tasks = [
-            _gdelt(claim, max_r),
-            _duckduckgo(claim, max_r),
-            _reddit(claim, max_r),
-            _serpapi(claim, max_r),
+            _gdelt(claim, max_r, client=client),
+            _duckduckgo(claim, max_r, client=client),
+            _reddit(claim, max_r, client=client),
+            _serpapi(claim, max_r, client=client),
         ]
 
     return await _gather_sources(tasks)
+
+
+@asynccontextmanager
+async def _http_client(shared: Optional[httpx.AsyncClient], headers: Optional[dict] = None):
+    """Reuse the caller's pooled AsyncClient when provided."""
+    if shared is not None:
+        yield shared
+        return
+    async with httpx.AsyncClient(
+        timeout=_TIMEOUT,
+        headers=headers or _SCRAPE_HEADERS,
+        follow_redirects=True,
+    ) as client:
+        yield client
 
 
 async def _gather_sources(sources) -> List[EvidenceItem]:
@@ -187,18 +204,20 @@ def _build_item(
 # SOURCE 1: Wikipedia
 # ─────────────────────────────────────────────────────────────────────────────
 
-async def _wikipedia(claim: str, max_results: int) -> List[EvidenceItem]:
+async def _wikipedia(claim: str, max_results: int, client: Optional[httpx.AsyncClient] = None) -> List[EvidenceItem]:
     breaker = get_breaker("wikipedia", fail_max=5, reset_timeout=120)
     results: List[EvidenceItem] = []
+    query = build_search_query(claim, max_terms=6)
     try:
         async with breaker:
             headers = {"User-Agent": _WIKI_UA}
-            async with httpx.AsyncClient(timeout=_TIMEOUT, headers=headers) as client:
-                search_resp = await client.get(
+            async with _http_client(client, headers=headers) as c:
+                search_resp = await c.get(
                     "https://en.wikipedia.org/w/api.php",
+                    headers=headers,
                     params={
                         "action": "query", "list": "search",
-                        "srsearch": claim[:200], "srlimit": max_results,
+                        "srsearch": query[:200], "srlimit": max_results,
                         "srwhat": "text", "format": "json",
                     },
                 )
@@ -208,8 +227,9 @@ async def _wikipedia(claim: str, max_results: int) -> List[EvidenceItem]:
                     return results
 
                 page_ids = "|".join(str(h["pageid"]) for h in hits[:max_results])
-                extract_resp = await client.get(
+                extract_resp = await c.get(
                     "https://en.wikipedia.org/w/api.php",
+                    headers=headers,
                     params={
                         "action": "query", "pageids": page_ids,
                         "prop": "extracts|info", "exintro": True,
@@ -237,10 +257,64 @@ async def _wikipedia(claim: str, max_results: int) -> List[EvidenceItem]:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# SOURCE 1b: Google News RSS (free, no key, reliable)
+# ─────────────────────────────────────────────────────────────────────────────
+
+async def _googlenews(claim: str, max_results: int, client: Optional[httpx.AsyncClient] = None) -> List[EvidenceItem]:
+    if not settings.google_news_rss_enabled:
+        return []
+    breaker = get_breaker("google_news_rss", fail_max=3, reset_timeout=60)
+    results: List[EvidenceItem] = []
+    query = build_search_query(claim, max_terms=8)
+    try:
+        async with breaker:
+            async with _http_client(client) as c:
+                resp = await c.get(
+                    "https://news.google.com/rss/search",
+                    params={"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"},
+                )
+                if resp.status_code != 200:
+                    logger.warning("[GoogleNews] HTTP %s", resp.status_code)
+                    return results
+                root = ET.fromstring(resp.text)
+                for entry in root.findall("./channel/item")[:max_results]:
+                    raw_title = (entry.findtext("title") or "").strip()
+                    link = (entry.findtext("link") or "").strip()
+                    pub_date = (entry.findtext("pubDate") or "").strip() or None
+                    desc = _strip_html(entry.findtext("description") or "")
+                    source_el = entry.find("source")
+                    source_name = (source_el.text.strip() if source_el is not None and source_el.text else "")
+                    source_url = source_el.attrib.get("url", "") if source_el is not None else ""
+                    if not raw_title or not link:
+                        continue
+                    title = raw_title
+                    if " - " in raw_title and source_name:
+                        parts = raw_title.rsplit(" - ", 1)
+                        if parts[1].strip().lower() == source_name.lower():
+                            title = parts[0].strip()
+                    cred = get_credibility_score(source_url or link, source_name or "Google News")
+                    snippet = desc if desc and desc != raw_title else f"{title}. Reported by {source_name or 'news outlet'}."
+                    results.append(_build_item(
+                        title,
+                        snippet,
+                        link,
+                        source_name or "Google News",
+                        cred_override=cred,
+                        published_at=pub_date,
+                    ))
+    except CircuitBreakerOpenError:
+        logger.warning("[GoogleNews] Circuit OPEN")
+    except Exception as e:
+        logger.warning("[GoogleNews] Request failed (%s): %r", type(e).__name__, e)
+    logger.info(f"[GoogleNews] {len(results)} items")
+    return results
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # SOURCE 2: Google Fact Check
 # ─────────────────────────────────────────────────────────────────────────────
 
-async def _factcheck(claim: str, max_results: int) -> List[EvidenceItem]:
+async def _factcheck(claim: str, max_results: int, client: Optional[httpx.AsyncClient] = None) -> List[EvidenceItem]:
     api_key = settings.google_factcheck_api_key
     if not api_key:
         return []
@@ -248,11 +322,14 @@ async def _factcheck(claim: str, max_results: int) -> List[EvidenceItem]:
     results: List[EvidenceItem] = []
     try:
         async with breaker:
-            async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-                resp = await client.get(
+            async with _http_client(client) as c:
+                resp = await c.get(
                     "https://factchecktools.googleapis.com/v1alpha1/claims:search",
                     params={"query": claim[:200], "key": api_key, "pageSize": max_results},
                 )
+                if resp.status_code != 200:
+                    logger.warning("[FactCheck] HTTP %s: %s", resp.status_code, resp.text[:160])
+                    return results
                 data = resp.json()
                 for ci in data.get("claims", []):
                     for review in ci.get("claimReview", []):
@@ -280,23 +357,29 @@ async def _factcheck(claim: str, max_results: int) -> List[EvidenceItem]:
 # SOURCE 3: GDELT
 # ─────────────────────────────────────────────────────────────────────────────
 
-async def _gdelt(claim: str, max_results: int) -> List[EvidenceItem]:
+async def _gdelt(claim: str, max_results: int, client: Optional[httpx.AsyncClient] = None) -> List[EvidenceItem]:
     if not settings.gdelt_enabled:
         return []
     breaker = get_breaker("gdelt", fail_max=3, reset_timeout=60)
     results: List[EvidenceItem] = []
+    query = build_search_query(claim, max_terms=6)
     try:
         async with breaker:
-            async with httpx.AsyncClient(timeout=_TIMEOUT, headers=_SCRAPE_HEADERS) as client:
-                resp = await client.get(
+            async with _http_client(client) as c:
+                resp = await c.get(
                     "https://api.gdeltproject.org/api/v2/doc/doc",
                     params={
-                        "query": claim[:200], "mode": "artlist",
+                        "query": query[:200], "mode": "artlist",
                         "maxrecords": max_results, "format": "json",
                         "sort": "DateDesc", "sourcelang": "english",
                     },
                 )
                 if resp.status_code != 200:
+                    logger.warning(
+                        "[GDELT] Request returned HTTP %s: %s",
+                        resp.status_code,
+                        resp.text[:200].replace("\n", " "),
+                    )
                     return results
                 for article in (resp.json().get("articles") or [])[:max_results]:
                     url = article.get("url", "")
@@ -310,7 +393,7 @@ async def _gdelt(claim: str, max_results: int) -> List[EvidenceItem]:
     except CircuitBreakerOpenError:
         logger.warning("[GDELT] Circuit OPEN")
     except Exception as e:
-        logger.warning(f"[GDELT] Error: {e}")
+        logger.warning("[GDELT] Request failed (%s): %r", type(e).__name__, e)
     logger.info(f"[GDELT] {len(results)} items")
     return results
 
@@ -319,19 +402,20 @@ async def _gdelt(claim: str, max_results: int) -> List[EvidenceItem]:
 # SOURCE 4: NewsAPI
 # ─────────────────────────────────────────────────────────────────────────────
 
-async def _newsapi(claim: str, max_results: int) -> List[EvidenceItem]:
+async def _newsapi(claim: str, max_results: int, client: Optional[httpx.AsyncClient] = None) -> List[EvidenceItem]:
     api_key = settings.news_api_key
     if not api_key:
         return []
     breaker = get_breaker("newsapi", fail_max=3, reset_timeout=60)
     results: List[EvidenceItem] = []
+    query = build_search_query(claim, max_terms=6)
     try:
         async with breaker:
-            async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-                resp = await client.get(
+            async with _http_client(client) as c:
+                resp = await c.get(
                     "https://newsapi.org/v2/everything",
                     params={
-                        "q": claim[:100], "language": "en",
+                        "q": query[:100], "language": "en",
                         "sortBy": "relevancy", "pageSize": max_results,
                         "apiKey": api_key,
                     },
@@ -363,21 +447,20 @@ async def _newsapi(claim: str, max_results: int) -> List[EvidenceItem]:
 # SOURCE 5: DuckDuckGo
 # ─────────────────────────────────────────────────────────────────────────────
 
-async def _duckduckgo(claim: str, max_results: int) -> List[EvidenceItem]:
+async def _duckduckgo(claim: str, max_results: int, client: Optional[httpx.AsyncClient] = None) -> List[EvidenceItem]:
     if not settings.ddg_enabled:
         return []
     breaker = get_breaker("duckduckgo", fail_max=5, reset_timeout=120)
     results: List[EvidenceItem] = []
     try:
         async with breaker:
-            async with httpx.AsyncClient(
-                timeout=_TIMEOUT, headers=_SCRAPE_HEADERS, follow_redirects=True
-            ) as client:
-                resp = await client.get(
+            async with _http_client(client) as c:
+                resp = await c.get(
                     "https://html.duckduckgo.com/html/",
                     params={"q": claim[:200], "kl": "us-en"},
                 )
                 if resp.status_code != 200:
+                    logger.warning("[DDG] HTTP %s (likely rate-limited/blocked)", resp.status_code)
                     return results
                 blocks = re.findall(
                     r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>'
@@ -385,6 +468,8 @@ async def _duckduckgo(claim: str, max_results: int) -> List[EvidenceItem]:
                     resp.text,
                     re.DOTALL,
                 )
+                if not blocks:
+                    logger.warning("[DDG] 0 parsed results (possible CAPTCHA/layout change)")
                 for url_enc, title_html, snippet_html in blocks[:max_results]:
                     url = _extract_ddg_url(url_enc)
                     title = _strip_html(title_html)
@@ -415,7 +500,7 @@ def _extract_ddg_url(raw: str) -> str:
 # SOURCE 6: Reddit
 # ─────────────────────────────────────────────────────────────────────────────
 
-async def _reddit(claim: str, max_results: int) -> List[EvidenceItem]:
+async def _reddit(claim: str, max_results: int, client: Optional[httpx.AsyncClient] = None) -> List[EvidenceItem]:
     if not settings.reddit_enabled:
         return []
     reddit_ua = f"OSINT-Verify/1.0 Python/httpx (research; contact {settings.wikipedia_email})"
@@ -423,17 +508,15 @@ async def _reddit(claim: str, max_results: int) -> List[EvidenceItem]:
     results: List[EvidenceItem] = []
     try:
         async with breaker:
-            keywords = " ".join(claim.split()[:6])
-            async with httpx.AsyncClient(
-                timeout=_TIMEOUT,
-                headers={"User-Agent": reddit_ua},
-                follow_redirects=True,
-            ) as client:
-                resp = await client.get(
+            keywords = build_search_query(claim, max_terms=6)
+            async with _http_client(client, headers={"User-Agent": reddit_ua}) as c:
+                resp = await c.get(
                     "https://www.reddit.com/search.json",
+                    headers={"User-Agent": reddit_ua},
                     params={"q": keywords, "sort": "relevance", "t": "month", "limit": max_results * 2},
                 )
                 if resp.status_code != 200:
+                    logger.warning("[Reddit] HTTP %s (likely rate-limited/blocked)", resp.status_code)
                     return results
                 for post in (resp.json().get("data", {}).get("children", []))[:max_results]:
                     pd = post.get("data", {})
@@ -460,7 +543,7 @@ async def _reddit(claim: str, max_results: int) -> List[EvidenceItem]:
 # SOURCE 7: SERP API
 # ─────────────────────────────────────────────────────────────────────────────
 
-async def _serpapi(claim: str, max_results: int) -> List[EvidenceItem]:
+async def _serpapi(claim: str, max_results: int, client: Optional[httpx.AsyncClient] = None) -> List[EvidenceItem]:
     api_key = settings.serp_api_key
     if not api_key:
         return []
@@ -468,14 +551,17 @@ async def _serpapi(claim: str, max_results: int) -> List[EvidenceItem]:
     results: List[EvidenceItem] = []
     try:
         async with breaker:
-            async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-                resp = await client.get(
+            async with _http_client(client) as c:
+                resp = await c.get(
                     "https://serpapi.com/search",
                     params={
                         "q": claim[:100], "api_key": api_key,
                         "engine": "google", "num": max_results, "hl": "en",
                     },
                 )
+                if resp.status_code != 200:
+                    logger.warning("[SERP] HTTP %s: %s", resp.status_code, resp.text[:160])
+                    return results
                 data = resp.json()
                 for r in (data.get("organic_results") or [])[:max_results]:
                     url = r.get("link", "")
@@ -543,12 +629,14 @@ async def collect_all_evidence(
     if settings.offline_mode:
         return await _offline_fallback(claim)
 
-    return await _gather_sources([
-        _wikipedia(claim, max_r),
-        _factcheck(claim, max_r),
-        _gdelt(claim, max_r),
-        _newsapi(claim, max_r),
-        _duckduckgo(claim, max_r),
-        _reddit(claim, max_r),
-        _serpapi(claim, max_r),
-    ])
+    async with build_async_client() as client:
+        return await _gather_sources([
+            _wikipedia(claim, max_r, client=client),
+            _googlenews(claim, max_r, client=client),
+            _factcheck(claim, max_r, client=client),
+            _gdelt(claim, max_r, client=client),
+            _newsapi(claim, max_r, client=client),
+            _duckduckgo(claim, max_r, client=client),
+            _reddit(claim, max_r, client=client),
+            _serpapi(claim, max_r, client=client),
+        ])

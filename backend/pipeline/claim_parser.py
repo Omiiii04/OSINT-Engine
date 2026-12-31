@@ -118,10 +118,87 @@ def detect_intent(text: str) -> str:
     return "assertion"
 
 
+_STOPWORDS = {
+    "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
+    "have", "has", "had", "do", "does", "did", "will", "would", "shall",
+    "should", "may", "might", "must", "can", "could", "to", "of", "in",
+    "for", "on", "with", "at", "by", "from", "as", "into", "about", "like",
+    "through", "after", "over", "between", "out", "against", "during",
+    "without", "before", "under", "around", "among", "that", "this", "these",
+    "those", "their", "there", "they", "them", "then", "than", "when",
+    "where", "which", "while", "who", "whom", "whose", "what", "why", "how",
+    "and", "or", "but", "not", "no", "nor", "if", "so", "just", "very",
+    "also", "more", "most", "some", "such", "only", "own", "same", "both",
+    "each", "every", "all", "any", "its", "his", "her", "our", "your",
+    "says", "said", "claim", "claims", "claimed", "reports", "reported",
+    "reportedly", "allegedly", "breaking", "news", "true", "false",
+}
+
+_ENTITY_PHRASE_RE = re.compile(
+    r"\b(?:[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*|[A-Z]{2,6})\b"
+)
+_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+
+
+def _extract_fallback_entities(text: str) -> List[dict]:
+    """Lightweight regex entity extractor for installs without spaCy."""
+    seen = set()
+    entities: List[dict] = []
+
+    for match in _ENTITY_PHRASE_RE.finditer(text):
+        phrase = match.group(0).strip()
+        is_acronym = phrase.isupper() and len(phrase) >= 2
+        if (not is_acronym and phrase.lower() in _STOPWORDS) or phrase.lower() in seen:
+            continue
+        # Skip single capitalized word at sentence start if it's a common verb/noun? Keep acronyms & multi-word
+        if match.start() == 0 and " " not in phrase and not phrase.isupper() and len(phrase) <= 3:
+            continue
+        seen.add(phrase.lower())
+        entities.append({"text": phrase, "label": "ORG" if phrase.isupper() else "ENTITY"})
+
+    for year in _YEAR_RE.findall(text):
+        if year not in seen:
+            seen.add(year)
+            entities.append({"text": year, "label": "DATE"})
+
+    return entities[:12]
+
+
+def _extract_fallback_keywords(text: str, max_terms: int = 10) -> List[str]:
+    """Keep short acronyms (US, UN, WHO, AI) and numbers while dropping stopwords."""
+    tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9'-]*", text)
+    keywords: List[str] = []
+    seen = set()
+    for token in tokens:
+        cleaned = token.strip("'-")
+        low = cleaned.lower()
+        is_acronym = cleaned.isupper() and len(cleaned) >= 2 and cleaned.isalpha()
+        is_year_or_num = any(ch.isdigit() for ch in cleaned) and len(cleaned) >= 2
+        if not is_acronym and low in _STOPWORDS:
+            continue
+        if low in seen:
+            continue
+        if is_acronym or is_year_or_num or len(cleaned) >= 3:
+            seen.add(low)
+            keywords.append(cleaned if is_acronym else low)
+        if len(keywords) >= max_terms:
+            break
+    return keywords
+
+
+def build_search_query(claim: str, max_terms: int = 8) -> str:
+    """Build a concise keyword query for search/news APIs without needing spaCy."""
+    clean = claim.strip().strip('"\'?!.')
+    keywords = _extract_fallback_keywords(clean, max_terms=max_terms)
+    if len(keywords) >= 2:
+        return " ".join(keywords)
+    return clean[:120]
+
+
 def parse_claim(text: str, claim_type_hint: str = "general") -> ParsedClaim:
     """
     Full claim parsing pipeline:
-      1. spaCy NER — extract entities
+      1. Entity extraction (spaCy if available, lightweight regex otherwise)
       2. Claim type detection
       3. Intent detection
       4. Compound splitting
@@ -155,11 +232,8 @@ def parse_claim(text: str, claim_type_hint: str = "general") -> ParsedClaim:
         })[:10]
 
     else:
-        # Minimal fallback without spaCy
-        keywords = [
-            w.lower() for w in text.split()
-            if len(w) > 4 and w.isalpha()
-        ][:10]
+        entities = _extract_fallback_entities(text)
+        keywords = _extract_fallback_keywords(text, max_terms=10)
 
     sub_claims = split_compound_claim(text)
     is_compound = len(sub_claims) > 1

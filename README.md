@@ -86,12 +86,12 @@ See [Python requirements](requirements.txt), the [frontend lockfile](frontend/pa
 
 | Model | How it runs |
 |---|---|
-| `all-MiniLM-L6-v2` | Encodes claims and evidence on CPU. The database stores 384-dimensional claim vectors. |
-| `facebook/bart-large-mnli` | Classifies stance. The loader uses the configured local model directory when it exists and otherwise requests this model by name. CPU is the default. |
-| `en_core_web_sm` | Optional spaCy model for entity extraction. The parser uses simpler keyword rules if loading fails. |
-| Vision and OCR | A vision-capable LM Studio model can read an uploaded image. EasyOCR initializes on demand and uses CUDA when available. |
+| `all-MiniLM-L6-v2` | Optional encoder installed with `requirements-ml.txt`. Without it, compact token vectors keep ranking available. |
+| `facebook/bart-large-mnli` | Optional stance model installed with `requirements-ml.txt`. Without it, conservative phrase rules classify only clear signals and leave uncertain evidence neutral. |
+| `en_core_web_sm` | Optional spaCy model for entity extraction. The parser uses keyword rules when it is unavailable. |
+| Vision and OCR | A vision-capable LM Studio model can read an uploaded image. EasyOCR is optional and initializes on demand. |
 
-LM Studio and Gemini are optional for explanations. If neither produces a usable response, the engine returns a verdict-specific template.
+LM Studio and OpenRouter are optional for explanations. OpenRouter defaults to `openrouter/free`, which routes each request to an available free model. If neither provider produces a usable response, the engine returns a verdict-specific template.
 
 ## Installation
 
@@ -113,31 +113,32 @@ docker compose up -d
 docker compose ps
 ```
 
-### 3. Install the backend
+### 3. Install and run the lightweight backend
 
-From the repository root, create the virtual environment inside `backend/`.
+The default install omits PyTorch, Transformers and model weights. It can run without Docker; database history and Redis-backed cache or jobs will be unavailable until those services are configured.
 
 ```bash
-cd backend
-python -m venv venv
+python -m venv .venv
 ```
 
-Activate it in PowerShell.
+Activate it in PowerShell and install the base dependencies:
 
 ```powershell
-.\venv\Scripts\Activate
+\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m uvicorn main:app --app-dir backend --host 127.0.0.1 --port 8000 --reload
 ```
 
-For a Bash shell, use the following activation command instead.
+For production, bind to the port supplied by the hosting platform:
 
 ```bash
-source venv/bin/activate
+python -m uvicorn main:app --app-dir backend --host 0.0.0.0 --port ${PORT:-8000}
 ```
 
-Install the Python dependencies while still in `backend/`. The ML and vision packages can require substantial downloads.
+Local ML and OCR are optional and require large downloads. Install them only when those features are needed:
 
 ```bash
-pip install -r ../requirements.txt
+python -m pip install -r requirements-ml.txt
 ```
 
 ### 4. Build the dashboard
@@ -176,6 +177,7 @@ Follow the [Chrome extension setup](extension/GUIDE.md#setup). The manifest load
 | `REDIS_URL` | No | Cache, Celery broker and result backend, job status and events | `redis://localhost:6379/0` |
 | `CACHE_TTL_DAYS` | No | Lifetime of a cached report in days | `7` |
 | `OFFLINE_MODE` | No | Skip online searches, remote inputs, translation and model warm-up | `false` |
+| `PRELOAD_LOCAL_MODELS` | No | Load optional local stance and embedding models during startup instead of on first use | `false` |
 
 ### Models and explanation providers
 
@@ -186,8 +188,10 @@ Follow the [Chrome extension setup](extension/GUIDE.md#setup). The manifest load
 | `LM_STUDIO_BASE_URL` | No | Model discovery, vision and text completions | `http://localhost:1234/v1` |
 | `LM_STUDIO_MODEL` | No | Text model identifier used when discovery cannot select a loaded model | `local-model` |
 | `LM_STUDIO_TIMEOUT` | No | Completion request timeout in seconds | `60` |
-| `GEMINI_API_KEY` | Only for Gemini | Enable the cloud explanation fallback | Empty |
-| `GEMINI_MODEL` | No | Model requested for Gemini explanations | `gemini-3-flash-preview` |
+| `OPENROUTER_API_KEY` | Only for OpenRouter | Enable the cloud explanation fallback | Empty |
+| `OPENROUTER_MODEL` | No | OpenRouter model or router identifier | `openrouter/free` |
+
+`openrouter/free` selects from free models available at request time. Free model routes are rate limited and can become temporarily unavailable; OpenRouter will return an error and the app falls back to its explanation template. Setting `OPENROUTER_MODEL` to a paid model can incur charges.
 
 ### Evidence retrieval
 
@@ -224,10 +228,10 @@ Follow the [Chrome extension setup](extension/GUIDE.md#setup). The manifest load
 
 ### Start the API
 
-Run this in `backend/` with its virtual environment active.
+Run this from the repository root with the virtual environment active.
 
 ```bash
-uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+python -m uvicorn main:app --app-dir backend --host 127.0.0.1 --port 8000 --reload
 ```
 
 Open [the verification page](http://localhost:8000/) or [the dashboard](http://localhost:8000/dashboard). When a frontend build is absent, FastAPI redirects these pages to the frontend development server. Check [service health](http://localhost:8000/health) for the database, Redis, offline mode, and stance model status.
@@ -248,7 +252,7 @@ Read `claim_text` first, especially after extraction. Then compare `verdict` and
 | Article URL | The first `h1`, then `og:title`, then `title` from up to 2 MiB of static HTML. For JavaScript-rendered pages, paste the headline directly. |
 | Image | Text or a caption extracted from `image_url` or `image_base64`. The limits are 10 MiB and 25 megapixels. The verdict applies to the extracted claim. Image provenance remains unverified. |
 
-Remote URLs must use public HTTP or HTTPS addresses on default ports. Online checks can send claim text to search and translation services. If Gemini is enabled, the explanation fallback can also send claim and evidence details to Gemini.
+Remote URLs must use public HTTP or HTTPS addresses on default ports. Online checks can send claim text to search and translation services. If OpenRouter is enabled, the explanation fallback can also send claim and evidence details to OpenRouter.
 
 For a single claim, the [verdict rules](backend/pipeline/verdict.py) require evidence taking a position from at least two independent publisher domains before returning `TRUE` or `FALSE`. Closely divided evidence can yield `CONFLICTING`. Mixed evidence or a timing mismatch can yield `MISLEADING`. Insufficient evidence yields `UNVERIFIED`. Neutral-only evidence has no support bar.
 
