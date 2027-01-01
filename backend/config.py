@@ -65,7 +65,7 @@ class Settings(BaseSettings):
     stance_llm_enabled:         bool = True
 
     # ── Embeddings (384-dim, free tier APIs or lightweight fallback) ──────────
-    # auto = try hf -> gemini -> local sentence_transformers -> hashed
+    # auto = try gemini -> local sentence_transformers -> hf -> hashed
     embedding_provider:     str = "auto"
     hf_api_token:           str = ""
     hf_embedding_model:     str = "sentence-transformers/all-MiniLM-L6-v2"
@@ -90,12 +90,14 @@ class Settings(BaseSettings):
 
     # GDELT (no key — free global news monitoring)
     gdelt_enabled: bool = True
+    gdelt_timeout_seconds: int = 12
+    gdelt_max_retries: int = 1
 
-    # DuckDuckGo (no key — HTML scrape)
-    ddg_enabled: bool = True
+    # DuckDuckGo (no key — HTML scrape; disabled due to HTTP 202 throttling)
+    ddg_enabled: bool = False
 
-    # Reddit (no key — public JSON API)
-    reddit_enabled: bool = True
+    # Reddit (anonymous JSON API blocked with HTTP 403)
+    reddit_enabled: bool = False
 
     # ── Model Paths ───────────────────────────────────────────────────────────
     # BART-MNLI — resolved relative to project root automatically
@@ -108,6 +110,9 @@ class Settings(BaseSettings):
     early_exit_tier1_threshold:   int   = 2
     early_exit_ratio_high:        float = 0.80
     early_exit_ratio_low:         float = 0.20
+    quality_gate_min_tier1:       int   = 1
+    quality_gate_min_clusters:    int   = 2
+    quality_gate_min_snippet_chars: int = 120
     mutation_similarity_threshold: float = 0.75
     confidence_sigmoid_scale:     float = 10.0
     adversarial_paraphrase_threshold: float = 0.70

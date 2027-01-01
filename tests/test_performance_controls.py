@@ -19,9 +19,48 @@ def make_item(url: str, stance: str = "SUPPORTING"):
 
 def test_staged_runtime_skips_stage2_when_stage1_is_sufficient(monkeypatch):
     stage1_items = [
-        make_item("https://www.reuters.com/a"),
-        make_item("https://www.bbc.com/a"),
-        make_item("https://www.apnews.com/a"),
+        EvidenceItem(
+            title="Reuters confirms officials signed accord",
+            snippet=(
+                "Geneva diplomats confirmed Tuesday that negotiators signed the framework "
+                "accord after midnight following three days of closed plenary sessions."
+            ),
+            url="https://www.reuters.com/a",
+            source="reuters.com",
+            stance="SUPPORTING",
+            credibility=0.95,
+            stance_confidence=0.95,
+            semantic_similarity=0.92,
+            published_at="2026-04-09",
+        ),
+        EvidenceItem(
+            title="BBC verifies ministry statement",
+            snippet=(
+                "A spokesperson for the ministry released the signed memorandum to reporters "
+                "in London and explained the implementation timetable starting next quarter."
+            ),
+            url="https://www.bbc.com/a",
+            source="bbc.com",
+            stance="SUPPORTING",
+            credibility=0.95,
+            stance_confidence=0.95,
+            semantic_similarity=0.92,
+            published_at="2026-04-09",
+        ),
+        EvidenceItem(
+            title="AP reviews primary filing",
+            snippet=(
+                "Documents filed with the regional registry match briefings provided by two "
+                "independent observers who attended the formal ratification vote."
+            ),
+            url="https://www.apnews.com/a",
+            source="apnews.com",
+            stance="SUPPORTING",
+            credibility=0.95,
+            stance_confidence=0.95,
+            semantic_similarity=0.92,
+            published_at="2026-04-09",
+        ),
     ]
 
     async def fake_collect(claim, stage, max_per_source=None, client=None):

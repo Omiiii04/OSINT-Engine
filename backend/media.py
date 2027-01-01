@@ -14,27 +14,70 @@ MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_PAGE_BYTES = 2 * 1024 * 1024
 
 
-class HeadlineParser(HTMLParser):
+_SKIP_TAGS = {"script", "style", "nav", "footer", "header", "aside", "noscript", "svg", "form"}
+
+
+class ArticleParser(HTMLParser):
     def __init__(self):
         super().__init__()
-        self.fields = {"h1": [], "title": [], "og:title": []}
+        self.fields = {"h1": [], "title": [], "og:title": [], "description": []}
         self.current = None
+        self._skip_depth = 0
+        self._article_depth = 0
+        self._in_p = False
+        self._p_buf: list[str] = []
+        self._article_paragraphs: list[str] = []
+        self._all_paragraphs: list[str] = []
 
     def handle_starttag(self, tag, attrs):
+        if tag in _SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if tag in ("article", "main"):
+            self._article_depth += 1
+        if self._skip_depth:
+            return
         if tag in ("h1", "title") and not self.fields[tag]:
             self.current = tag
-        if tag == "meta":
+        elif tag == "p":
+            self._in_p = True
+            self._p_buf = []
+        elif tag == "meta":
             meta = dict(attrs)
-            if meta.get("property") == "og:title" and meta.get("content"):
-                self.fields["og:title"] = [meta["content"]]
+            prop = (meta.get("property") or "").lower()
+            name = (meta.get("name") or "").lower()
+            content = meta.get("content") or ""
+            if prop == "og:title" and content:
+                self.fields["og:title"] = [content]
+            elif prop == "og:description" and content and not self.fields["description"]:
+                self.fields["description"] = [content]
+            elif name == "description" and content and not self.fields["description"]:
+                self.fields["description"] = [content]
 
     def handle_data(self, data):
+        if self._skip_depth:
+            return
         if self.current:
             self.fields[self.current].append(data)
+        if self._in_p:
+            self._p_buf.append(data)
 
     def handle_endtag(self, tag):
+        if tag in _SKIP_TAGS and self._skip_depth:
+            self._skip_depth -= 1
+            return
         if self.current == tag:
             self.current = None
+        if tag == "p" and self._in_p:
+            self._in_p = False
+            text = " ".join("".join(self._p_buf).split())
+            if len(text) >= 25:
+                self._all_paragraphs.append(text)
+                if self._article_depth > 0:
+                    self._article_paragraphs.append(text)
+            self._p_buf = []
+        if tag in ("article", "main") and self._article_depth:
+            self._article_depth -= 1
 
     def headline(self):
         for field in ("h1", "og:title", "title"):
@@ -42,6 +85,17 @@ class HeadlineParser(HTMLParser):
             if text:
                 return text[:2000]
         return ""
+
+    def body(self, max_chars: int = 2000) -> str:
+        paragraphs = self._article_paragraphs or self._all_paragraphs
+        if paragraphs:
+            joined = "\n\n".join(paragraphs)
+            return joined[:max_chars].strip()
+        desc = " ".join("".join(self.fields["description"]).split())
+        return desc[:max_chars].strip()
+
+
+HeadlineParser = ArticleParser
 
 
 async def _read_public_url(raw_url: str, limit: int) -> bytes:
@@ -92,14 +146,19 @@ async def download(url: str, limit: int) -> bytes:
         raise HTTPException(400, "Unable to retrieve the requested URL.") from exc
 
 
-async def article_claim(url: str) -> str:
+async def article_input(url: str) -> tuple[str, str]:
     page = await download(url, MAX_PAGE_BYTES)
-    parser = HeadlineParser()
+    parser = ArticleParser()
     parser.feed(page.decode("utf-8", errors="replace"))
     parser.close()
     headline = parser.headline()
     if not headline:
         raise HTTPException(400, "No headline found. Paste the claim text instead.")
+    return headline, parser.body()
+
+
+async def article_claim(url: str) -> str:
+    headline, _ = await article_input(url)
     return headline
 
 

@@ -12,6 +12,7 @@ All paths return L2-normalized 384-dim float32 arrays compatible with pgvector v
 import hashlib
 import logging
 import re
+import time
 from typing import List, Optional
 
 import httpx
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 # ── Lazy singleton local model ────────────────────────────────────────────────
 _model = None
 _model_checked = False
+_hf_disabled_until: float = 0.0
 MODEL_NAME = "all-MiniLM-L6-v2"
 EMBEDDING_DIM = 384
 
@@ -70,8 +72,9 @@ def _get_model():
 
 def _hf_embed_batch(texts: List[str]) -> Optional[np.ndarray]:
     """Free Hugging Face Inference Router (all-MiniLM-L6-v2, 384-dim)."""
+    global _hf_disabled_until
     token = (settings.hf_api_token or "").strip()
-    if not token or not texts:
+    if not token or not texts or time.monotonic() < _hf_disabled_until:
         return None
     breaker = get_breaker("hf_embeddings", fail_max=3, reset_timeout=60)
     if breaker.is_open:
@@ -88,6 +91,14 @@ def _hf_embed_batch(texts: List[str]) -> Optional[np.ndarray]:
                 headers={"Authorization": f"Bearer {token}"},
                 json={"inputs": [t[:1000] for t in texts]},
             )
+            if resp.status_code in (401, 402, 403):
+                _hf_disabled_until = time.monotonic() + 3600.0
+                breaker.record_failure()
+                logger.warning(
+                    "[Embedder] HF Inference returned HTTP %s (paid credits/auth required) — disabling for 1h",
+                    resp.status_code,
+                )
+                return None
             resp.raise_for_status()
             data = resp.json()
         # Handle either [[...], ...] or token-level [[[...], ...], ...] by mean-pooling
@@ -157,7 +168,7 @@ def _resolve_order() -> List[str]:
         return ["local", "hashed"]
     if choice == "hashed":
         return ["hashed"]
-    return ["hf", "gemini", "local", "hashed"]
+    return ["gemini", "local", "hf", "hashed"]
 
 
 # ── Core functions ────────────────────────────────────────────────────────────

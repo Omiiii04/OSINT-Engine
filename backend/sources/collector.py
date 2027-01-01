@@ -191,6 +191,8 @@ def _build_item(
     source: str,
     cred_override: float = None,
     published_at=None,
+    evidence_kind: str = "snippet",
+    source_domain: str = "",
 ) -> EvidenceItem:
     cred = cred_override if cred_override is not None else get_credibility_score(url, source)
     snippet = _top_sentences(_strip_html(snippet))
@@ -201,6 +203,8 @@ def _build_item(
         source=source,
         credibility=cred,
         published_at=published_at,
+        evidence_kind=evidence_kind,
+        source_domain=source_domain,
     )
 
 
@@ -251,7 +255,15 @@ async def _wikipedia(claim: str, max_results: int, client: Optional[httpx.AsyncC
                         f"https://en.wikipedia.org/wiki/"
                         f"{urllib.parse.quote(hit['title'].replace(' ', '_'))}"
                     )
-                    results.append(_build_item(hit["title"], extract[:2000], url, "Wikipedia", 0.65))
+                    ev_kind = (
+                        "full_article"
+                        if len(extract.strip()) >= settings.quality_gate_min_snippet_chars
+                        else "snippet"
+                    )
+                    results.append(_build_item(
+                        hit["title"], extract[:2000], url, "Wikipedia", 0.65,
+                        evidence_kind=ev_kind,
+                    ))
     except CircuitBreakerOpenError:
         logger.warning("[Wikipedia] Circuit OPEN")
     except Exception as e:
@@ -297,7 +309,9 @@ async def _googlenews(claim: str, max_results: int, client: Optional[httpx.Async
                         if parts[1].strip().lower() == source_name.lower():
                             title = parts[0].strip()
                     cred = get_credibility_score(source_url or link, source_name or "Google News")
-                    snippet = desc if desc and desc != raw_title else f"{title}. Reported by {source_name or 'news outlet'}."
+                    has_desc = bool(desc and desc != raw_title)
+                    snippet = desc if has_desc else f"{title}. Reported by {source_name or 'news outlet'}."
+                    pub_domain = urllib.parse.urlparse(source_url).netloc if source_url else ""
                     results.append(_build_item(
                         title,
                         snippet,
@@ -305,6 +319,8 @@ async def _googlenews(claim: str, max_results: int, client: Optional[httpx.Async
                         source_name or "Google News",
                         cred_override=cred,
                         published_at=pub_date,
+                        evidence_kind="snippet" if has_desc else "headline_only",
+                        source_domain=pub_domain,
                     ))
     except CircuitBreakerOpenError:
         logger.warning("[GoogleNews] Circuit OPEN")
@@ -347,7 +363,8 @@ async def _factcheck(claim: str, max_results: int, client: Optional[httpx.AsyncC
                             f"Claim reviewed: {ci.get('text', '')[:200]}"
                         )
                         results.append(_build_item(
-                            f"{publisher}: {rating}", snippet, url, publisher, 0.93, review.get("reviewDate")
+                            f"{publisher}: {rating}", snippet, url, publisher, 0.93, review.get("reviewDate"),
+                            evidence_kind="fact_check",
                         ))
     except CircuitBreakerOpenError:
         logger.warning("[FactCheck] Circuit OPEN")
@@ -369,21 +386,38 @@ async def _gdelt(claim: str, max_results: int, client: Optional[httpx.AsyncClien
     query = build_search_query(claim, max_terms=6)
     try:
         async with breaker:
+            gdelt_timeout = httpx.Timeout(
+                connect=10.0,
+                read=float(settings.gdelt_timeout_seconds),
+                write=5.0,
+                pool=5.0,
+            )
+            max_retries = max(0, settings.gdelt_max_retries)
+            resp = None
             async with _http_client(client) as c:
-                resp = await c.get(
-                    "https://api.gdeltproject.org/api/v2/doc/doc",
-                    params={
-                        "query": query[:200], "mode": "artlist",
-                        "maxrecords": max_results, "format": "json",
-                        "sort": "DateDesc", "sourcelang": "english",
-                    },
-                )
-                if resp.status_code != 200:
-                    logger.warning(
-                        "[GDELT] Request returned HTTP %s: %s",
-                        resp.status_code,
-                        resp.text[:200].replace("\n", " "),
-                    )
+                for attempt in range(max_retries + 1):
+                    try:
+                        resp = await c.get(
+                            "https://api.gdeltproject.org/api/v2/doc/doc",
+                            params={
+                                "query": query[:200], "mode": "artlist",
+                                "maxrecords": max_results, "format": "json",
+                                "sort": "DateDesc", "sourcelang": "english",
+                            },
+                            timeout=gdelt_timeout,
+                        )
+                        if resp.status_code in (429, 500, 502, 503, 504) and attempt < max_retries:
+                            await asyncio.sleep(0.6 * (attempt + 1))
+                            continue
+                        break
+                    except (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ConnectError):
+                        if attempt >= max_retries:
+                            raise
+                        await asyncio.sleep(0.6 * (attempt + 1))
+                if resp is None or resp.status_code != 200:
+                    code = resp.status_code if resp is not None else "none"
+                    body = resp.text[:200].replace("\n", " ") if resp is not None else ""
+                    logger.warning("[GDELT] Request returned HTTP %s: %s", code, body)
                     return results
                 for article in (resp.json().get("articles") or [])[:max_results]:
                     url = article.get("url", "")
@@ -393,7 +427,9 @@ async def _gdelt(claim: str, max_results: int, client: Optional[httpx.AsyncClien
                         continue
                     seen = article.get("seendate", "")
                     snippet = f"{title}. Reported by {source}. Indexed: {seen[:8]}."
-                    results.append(_build_item(title, snippet, url, source))
+                    results.append(_build_item(
+                        title, snippet, url, source, evidence_kind="headline_only",
+                    ))
     except CircuitBreakerOpenError:
         logger.warning("[GDELT] Circuit OPEN")
     except Exception as e:

@@ -41,7 +41,7 @@ def _score(claim, embedding, evidence):
     return compute_verdict(aggregate(classified, claim), classified)
 
 
-async def _score_async(claim, embedding, evidence):
+async def _score_async(claim, embedding, evidence, article_context: str = ""):
     from pipeline.aggregator import aggregate
     from pipeline.embedder import rank_evidence
     from pipeline.stance import classify_stance_bulk_async
@@ -49,11 +49,14 @@ async def _score_async(claim, embedding, evidence):
 
     ranked = await asyncio.to_thread(rank_evidence, embedding, evidence)
     ranked = ranked[:settings.evidence_max_articles * 3]
-    classified = await classify_stance_bulk_async(ranked, claim)
+    if article_context:
+        classified = await classify_stance_bulk_async(ranked, claim, article_context=article_context)
+    else:
+        classified = await classify_stance_bulk_async(ranked, claim)
     return compute_verdict(aggregate(classified, claim), classified)
 
 
-async def verify(job_id: str | None, claim: str, claim_type: str) -> dict:
+async def verify(job_id: str | None, claim: str, claim_type: str, article_context: str = "") -> dict:
     from cache.redis_client import get_cached_result, cache_result
     from db.database import get_pool
     from db.repository import save_report, upsert_claim
@@ -103,7 +106,12 @@ async def verify(job_id: str | None, claim: str, claim_type: str) -> dict:
 
     await stage("scoring", "Ranking evidence and classifying stance", 55)
     embedding = await asyncio.to_thread(embed, claim)
-    verdict, confidence, sources, trace = await _score_async(claim, embedding, evidence)
+    verdict, confidence, sources, trace = await _score_async(
+        claim, embedding, evidence, article_context=article_context,
+    )
+    if article_context:
+        trace["article_body_extracted"] = True
+        trace["article_body_chars"] = len(article_context)
 
     subclaims = []
     if should_run_subclaims(parsed, verdict, confidence):
@@ -121,9 +129,15 @@ async def verify(job_id: str | None, claim: str, claim_type: str) -> dict:
             trace.update(verdict_reason="compound_verdict", confidence_final=confidence)
 
     await stage("explaining", "Generating explanation", 88)
-    explanation, provider = await generate_explanation(
-        claim=claim, verdict=verdict, top_sources=sources, algorithm_trace=trace, sub_claims=subclaims,
-    )
+    if article_context:
+        explanation, provider = await generate_explanation(
+            claim=claim, verdict=verdict, top_sources=sources, algorithm_trace=trace,
+            sub_claims=subclaims, article_context=article_context,
+        )
+    else:
+        explanation, provider = await generate_explanation(
+            claim=claim, verdict=verdict, top_sources=sources, algorithm_trace=trace, sub_claims=subclaims,
+        )
     trace["llm_provider_used"] = provider
     result = {
         "verdict": verdict, "confidence": confidence, "explanation": explanation,

@@ -79,26 +79,73 @@ def test_early_exit_requires_independent_domains():
 
 def test_strong_multi_domain_support_true():
     evidence = [
-        make_item("https://www.reuters.com/a"),
-        make_item("https://www.bbc.com/a"),
-        make_item("https://www.apnews.com/a"),
+        make_item(
+            "https://www.reuters.com/a",
+            title="Reuters wire dispatch confirms agreement",
+            snippet=(
+                "Geneva diplomats confirmed on Tuesday that negotiators signed the framework "
+                "accord after midnight following three days of closed plenary sessions."
+            ),
+        ),
+        make_item(
+            "https://www.bbc.com/a",
+            title="BBC correspondent verifies official statement",
+            snippet=(
+                "A spokesperson for the ministry released the signed memorandum to reporters "
+                "in London and explained the implementation timetable starting next quarter."
+            ),
+        ),
+        make_item(
+            "https://www.apnews.com/a",
+            title="AP reviews primary filing and witness accounts",
+            snippet=(
+                "Documents filed with the regional registry match briefings provided by two "
+                "independent observers who attended the formal ratification vote."
+            ),
+        ),
     ]
     agg = aggregate(evidence, "Officials confirmed the claim.")
     verdict, confidence, _, trace = compute_verdict(agg, evidence)
     assert verdict == "TRUE"
     assert confidence >= 0.7
     assert trace["independent_domains"] >= 3
+    assert trace["quality_gate_passed"] is True
 
 
 def test_strong_multi_domain_contradiction_false():
     evidence = [
-        make_item("https://www.reuters.com/a", stance="CONTRADICTING"),
-        make_item("https://www.bbc.com/a", stance="CONTRADICTING"),
-        make_item("https://www.apnews.com/a", stance="CONTRADICTING"),
+        make_item(
+            "https://www.reuters.com/a",
+            stance="CONTRADICTING",
+            title="Reuters refutes viral allegation",
+            snippet=(
+                "Election commission records published online show no ballot discrepancy "
+                "and auditors certified every precinct count across the province."
+            ),
+        ),
+        make_item(
+            "https://www.bbc.com/a",
+            stance="CONTRADICTING",
+            title="BBC Reality Check debunks claim",
+            snippet=(
+                "Footage circulating on social platforms actually dates back four years "
+                "and depicts an unrelated municipal rehearsal in another city."
+            ),
+        ),
+        make_item(
+            "https://www.apnews.com/a",
+            stance="CONTRADICTING",
+            title="AP Fact Focus finds statement false",
+            snippet=(
+                "Spokespeople from both agencies rejected the assertion in written statements "
+                "and shared timestamped logs refuting the purported outage."
+            ),
+        ),
     ]
     agg = aggregate(evidence, "Officials confirmed the claim.")
-    verdict, _, _, _ = compute_verdict(agg, evidence)
+    verdict, _, _, trace = compute_verdict(agg, evidence)
     assert verdict == "FALSE"
+    assert trace["quality_gate_passed"] is True
 
 
 def test_near_even_high_credibility_split_conflicting():
@@ -148,3 +195,64 @@ def test_compound_confidence_penalizes_disagreement():
         {"text": "b", "verdict": "FALSE", "confidence": 0.8},
     ]
     assert aggregate_compound_confidence(sub_results, 0.9) < 0.85
+
+
+def test_quality_gate_rejects_zero_tier1_domains():
+    evidence = [
+        make_item(
+            f"https://outlet{i % 7}.example/story-{i}",
+            credibility=0.65,
+            title=f"Local outlet {i} story heading",
+            snippet=f"Unique coverage number {i} discussing regional infrastructure spending bills "
+                    f"and committee hearings across municipality district {i * 3} this month.",
+        )
+        for i in range(15)
+    ]
+    agg = aggregate(evidence, "Officials confirmed the claim.")
+    verdict, confidence, _, trace = compute_verdict(agg, evidence)
+    assert verdict == "UNVERIFIED"
+    assert confidence <= 0.55
+    assert trace["quality_gate_passed"] is False
+    assert "no_tier1_source" in trace["quality_gate_failures"]
+
+
+def test_quality_gate_rejects_cross_domain_syndication():
+    wire_copy = (
+        "Global trade negotiators concluded late-night tariff talks in Brussels after "
+        "agreeing on phased agricultural quotas and customs inspection timelines."
+    )
+    evidence = [
+        make_item(f"https://{host}/wire", title="Tariff talks conclude", snippet=wire_copy)
+        for host in ("reuters.com", "bbc.com", "apnews.com", "theguardian.com")
+    ]
+    agg = aggregate(evidence, "Negotiators concluded tariff talks.")
+    verdict, _, _, trace = compute_verdict(agg, evidence)
+    assert verdict == "UNVERIFIED"
+    assert trace["independent_clusters"] == 1
+    assert "syndicated_only" in trace["quality_gate_failures"]
+
+
+def test_quality_gate_rejects_headline_only_stubs():
+    evidence = [
+        EvidenceItem(
+            title=title,
+            snippet=f"{title}. Reported by {host}.",
+            url=f"https://{host}/story",
+            source=host,
+            stance="SUPPORTING",
+            credibility=0.95,
+            stance_confidence=0.9,
+            semantic_similarity=0.9,
+            published_at="2026-04-09",
+            evidence_kind="headline_only",
+        )
+        for host, title in (
+            ("reuters.com", "Agency announces satellite launch schedule"),
+            ("bbc.com", "Orbiting mission cleared for liftoff window"),
+            ("apnews.com", "Space engineers complete final booster fueling"),
+        )
+    ]
+    agg = aggregate(evidence, "Agency announced satellite launch.")
+    verdict, _, _, trace = compute_verdict(agg, evidence)
+    assert verdict == "UNVERIFIED"
+    assert "snippet_only" in trace["quality_gate_failures"]

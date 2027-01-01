@@ -253,6 +253,7 @@ async def classify_stance_bulk_async(
     evidence_list: list,
     claim: str,
     batch_size: Optional[int] = None,
+    article_context: str = "",
 ) -> list:
     """
     Preferred async entrypoint for deployment (zero local ML weights):
@@ -276,10 +277,14 @@ async def classify_stance_bulk_async(
             snippet = str(getattr(item, "snippet", "") or "")[:450]
             lines.append(f'[{idx}] {title} — {snippet}')
 
+        context_block = (
+            f"\nARTICLE EXCERPT (from submitted URL): {article_context[:800]}\n"
+            if article_context else ""
+        )
         prompt = (
             f"Classify whether each evidence snippet SUPPORTS, CONTRADICTS, or is "
             f"NEUTRAL/unrelated to the claim.\n\n"
-            f"CLAIM: {claim[:300]}\n\n"
+            f"CLAIM: {claim[:300]}\n{context_block}\n"
             f"EVIDENCE:\n" + "\n".join(lines) + "\n\n"
             f"Return ONLY valid JSON in this exact shape:\n"
             f'{{"results": [{{"id": 0, "stance": "SUPPORTING"|"CONTRADICTING"|"NEUTRAL", "confidence": 0.0-1.0}}]}}\n'

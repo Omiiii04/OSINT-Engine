@@ -71,7 +71,7 @@ def _close_worker_loop(**kwargs):
     max_retries=2,
     default_retry_delay=5,
 )
-def verify_claim_task(self, job_id: str, claim: str, claim_type: str = "general"):
+def verify_claim_task(self, job_id: str, claim: str, claim_type: str = "general", article_context: str = ""):
     """
     Full async verification pipeline wrapped as a Celery task.
     Publishes WebSocket events at each stage.
@@ -79,7 +79,11 @@ def verify_claim_task(self, job_id: str, claim: str, claim_type: str = "general"
     logger.info(f"[Task] Starting job {job_id} for claim: '{claim[:60]}'")
 
     try:
-        result = _run_async(_run_full_pipeline(job_id, claim, claim_type))
+        coro = (
+            _run_full_pipeline(job_id, claim, claim_type, article_context=article_context)
+            if article_context else _run_full_pipeline(job_id, claim, claim_type)
+        )
+        result = _run_async(coro)
         return result
     except Exception as exc:
         logger.error(f"[Task] FAILED job {job_id}: {exc}", exc_info=True)

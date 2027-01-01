@@ -47,6 +47,9 @@ class AggregationResult:
     opinionated_count: int = 0          # supporting + contradicting items
     independent_domains: int = 0        # unique root-domains in evidence
     opinionated_domains: int = 0
+    independent_clusters: int = 0       # non-syndicated clusters among opinionated items
+    opinionated_tier1_domains: int = 0  # unique Tier-1 root-domains with non-neutral stance
+    substantive_opinionated_count: int = 0  # full_article / fact_check / substantive snippet
     event_date: str | None = None
     quality_score: float = 0.0          # composite 0-1 quality signal
     adversarial_risk: float = 0.0       # 0-1; high = sensational/low-cred
@@ -167,10 +170,29 @@ def aggregate(evidence: list, claim: str = "") -> AggregationResult:
     result.contradicting_count = len(contradicting)
     result.neutral_count = len(neutral)
     result.opinionated_count = opinionated_count
+    opinionated = [item for item in supporting + contradicting if item.score > 0]
     result.opinionated_domains = len({
-        item.root_domain for item in supporting + contradicting
-        if item.score > 0 and item.root_domain
+        item.root_domain for item in opinionated if item.root_domain
     })
+    result.opinionated_tier1_domains = len({
+        item.root_domain for item in opinionated
+        if item.credibility >= 0.85 and item.root_domain
+    })
+    min_chars = settings.quality_gate_min_snippet_chars
+    result.substantive_opinionated_count = sum(
+        1 for item in opinionated
+        if getattr(item, "evidence_kind", "snippet") in ("full_article", "fact_check")
+        or (
+            getattr(item, "evidence_kind", "snippet") == "snippet"
+            and len((getattr(item, "snippet", "") or "").strip()) >= min_chars
+        )
+    )
+    try:
+        from pipeline.diversity import count_syndication_clusters
+        result.independent_clusters = count_syndication_clusters(opinionated)
+    except Exception as e:
+        logger.warning(f"[Aggregator] Syndication clustering error: {e}")
+        result.independent_clusters = result.opinionated_domains
 
     # ── Adversarial risk ──────────────────────────────────────────────────────
     if claim:
@@ -211,6 +233,8 @@ def aggregate(evidence: list, claim: str = "") -> AggregationResult:
     }
     can_exit = (
         len(tier1_domains) >= max(2, tier1_t)
+        and result.independent_clusters >= max(2, settings.quality_gate_min_clusters)
+        and result.substantive_opinionated_count >= 1
         and agreement >= 0.6
         and not (result.event_date and result.temporal_penalty > 0.25)
     )

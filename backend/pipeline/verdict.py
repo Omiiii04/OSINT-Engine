@@ -107,12 +107,27 @@ def compute_verdict(
             verdict = "MISLEADING"
             reason = f"borderline ratio={ratio:.3f}"
 
+    # ── Evidence-quality gate before returning TRUE or FALSE ──────────────────
+    gate_failures: List[str] = []
+    if verdict in ("TRUE", "FALSE"):
+        if agg.opinionated_tier1_domains < settings.quality_gate_min_tier1:
+            gate_failures.append("no_tier1_source")
+        if agg.independent_clusters < settings.quality_gate_min_clusters:
+            gate_failures.append("syndicated_only")
+        if agg.substantive_opinionated_count < 1:
+            gate_failures.append("snippet_only")
+    if gate_failures:
+        verdict = "UNVERIFIED"
+        reason = f"quality_gate:{','.join(gate_failures)}"
+
     raw_confidence = compute_confidence(agg)
     confidence = raw_confidence
 
     # Discount for uncertain verdicts
     if verdict in ("CONFLICTING", "UNVERIFIED"):
         confidence = round(confidence * 0.7, 3)
+        if gate_failures:
+            confidence = min(confidence, 0.55)
     elif verdict == "MISLEADING":
         confidence = round(confidence * 0.85, 3)
 
@@ -163,6 +178,11 @@ def compute_verdict(
         # FIX: these were referenced in tests but never populated
         "independent_domains": agg.independent_domains,
         "opinionated_domains": agg.opinionated_domains,
+        "independent_clusters": agg.independent_clusters,
+        "opinionated_tier1_domains": agg.opinionated_tier1_domains,
+        "substantive_opinionated_count": agg.substantive_opinionated_count,
+        "quality_gate_passed": not gate_failures,
+        "quality_gate_failures": gate_failures,
         "event_date": agg.event_date,
         "temporal_penalty": agg.temporal_penalty,
         "adversarial_risk": agg.adversarial_risk,
@@ -177,7 +197,10 @@ def compute_verdict(
     logger.info(
         f"[Verdict] {verdict} | conf={confidence} | "
         f"ratio={ratio:.3f} | n={n} | tier1={tier1} | "
-        f"domains={agg.independent_domains}"
+        f"domains={agg.independent_domains} | "
+        f"clusters={agg.independent_clusters} | "
+        f"tier1_dom={agg.opinionated_tier1_domains} | "
+        f"substantive={agg.substantive_opinionated_count}"
     )
 
     return verdict, confidence, sources_out, trace

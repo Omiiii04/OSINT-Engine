@@ -53,12 +53,65 @@ def root_domain(domain: str) -> str:
     return tail
 
 
+_SYNDICATION_STOPWORDS = {
+    "a", "an", "the", "is", "are", "was", "were", "be", "to", "of", "in",
+    "for", "on", "with", "at", "by", "from", "as", "and", "or", "that", "this",
+    "it", "its", "has", "have", "had", "reported", "says", "said", "news",
+}
+
+
 def annotate_domains(evidence: Iterable) -> None:
-    """Populate domain and root_domain fields in-place."""
+    """Populate domain and root_domain fields in-place, preferring publisher source_domain."""
     for item in evidence:
-        domain = extract_domain(getattr(item, "url", ""))
+        src_dom = getattr(item, "source_domain", "") or ""
+        domain = extract_domain(src_dom) or extract_domain(getattr(item, "url", ""))
         item.domain = domain
         item.root_domain = root_domain(domain)
+
+
+def _content_tokens(item) -> set[str]:
+    text = f"{getattr(item, 'title', '')} {getattr(item, 'snippet', '')}".lower()
+    return {t for t in _TEXT_TOKEN_RE.findall(text) if len(t) > 2 and t not in _SYNDICATION_STOPWORDS}
+
+
+def count_syndication_clusters(evidence: List, threshold: float = 0.70) -> int:
+    """Count independent evidence clusters across domains and near-duplicate text.
+
+    # ponytail: O(n^2) pairwise Jaccard; switch to MinHash/LSH if n ever exceeds ~50.
+    """
+    items = list(evidence)
+    n = len(items)
+    if n == 0:
+        return 0
+    annotate_domains(items)
+    parent = list(range(n))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(i: int, j: int) -> None:
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            parent[ri] = rj
+
+    token_sets = [_content_tokens(item) for item in items]
+    domains = [getattr(item, "root_domain", "") or getattr(item, "domain", "") for item in items]
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            if domains[i] and domains[i] == domains[j]:
+                union(i, j)
+                continue
+            a, b = token_sets[i], token_sets[j]
+            if a and b:
+                jaccard = len(a & b) / len(a | b)
+                if jaccard >= threshold:
+                    union(i, j)
+
+    return len({find(i) for i in range(n)})
 
 
 def _fingerprint_text(text: str) -> str:
@@ -137,6 +190,7 @@ def compute_diversity_metrics(evidence: List) -> dict:
     independent_domains = len(counts)
     return {
         "independent_domains": independent_domains,
+        "syndication_clusters": count_syndication_clusters(evidence),
         "top_domain_share": round(top_share, 4),
         "diversity_score": round(min(independent_domains / 4.0, 1.0), 4),
         "domain_counts": dict(counts),

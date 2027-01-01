@@ -164,35 +164,33 @@ async def _call_openrouter(
                 ],
                 "temperature": 0.0,
                 "max_tokens": tokens,
-                # Hide internal reasoning tokens so reasoning models return clean final text
-                "reasoning": {"exclude": True},
+                # Disable internal reasoning tokens so reasoning models return clean final text
+                "reasoning": {"effort": "none", "exclude": True},
             }
             if json_mode:
                 payload["response_format"] = {"type": "json_object"}
 
             try:
                 async with httpx.AsyncClient(timeout=req_timeout) as client:
+                    headers = {
+                        "Authorization": f"Bearer {settings.openrouter_api_key}",
+                        "Content-Type": "application/json",
+                        "X-Title": "OSINT-Engine",
+                    }
                     response = await client.post(
                         "https://openrouter.ai/api/v1/chat/completions",
-                        headers={
-                            "Authorization": f"Bearer {settings.openrouter_api_key}",
-                            "Content-Type": "application/json",
-                            "X-Title": "OSINT-Engine",
-                        },
+                        headers=headers,
                         json=payload,
                     )
-                    # Some free models reject response_format=json_object with HTTP 400
-                    if json_mode and response.status_code == 400:
-                        payload.pop("response_format", None)
-                        response = await client.post(
-                            "https://openrouter.ai/api/v1/chat/completions",
-                            headers={
-                                "Authorization": f"Bearer {settings.openrouter_api_key}",
-                                "Content-Type": "application/json",
-                                "X-Title": "OSINT-Engine",
-                            },
-                            json=payload,
-                        )
+                    # Some free models reject response_format or reasoning params with HTTP 400
+                    for optional_key in ("response_format", "reasoning"):
+                        if response.status_code == 400 and optional_key in payload:
+                            payload.pop(optional_key, None)
+                            response = await client.post(
+                                "https://openrouter.ai/api/v1/chat/completions",
+                                headers=headers,
+                                json=payload,
+                            )
                     response.raise_for_status()
                     result = response.json()
                     return _completion_text(result)
@@ -277,6 +275,7 @@ async def generate_explanation(
     top_sources: list,
     algorithm_trace: dict,
     sub_claims: Optional[list] = None,
+    article_context: str = "",
 ) -> tuple[str, str]:
     """
     Generate a 2-4 sentence explanation for the verdict.
@@ -304,10 +303,15 @@ async def generate_explanation(
         )
         subclaim_block = f"\nSUBCLAIM BREAKDOWN:\n{lines}"
 
+    article_block = (
+        f"\nSUBMITTED ARTICLE EXCERPT: {article_context[:600]}"
+        if article_context else ""
+    )
+
     prompt = f"""You are a professional fact-checker writing a verification report.
 A deterministic algorithm computed the verdict below. Write exactly 2-4 sentences explaining it.
 
-CLAIM: {claim}
+CLAIM: {claim}{article_block}
 ALGORITHM VERDICT: {verdict}
 SUPPORT RATIO: {ratio:.2f}  (1.0=fully supported, 0.0=fully contradicted)
 EVIDENCE COUNT: {evidence_count} sources analysed

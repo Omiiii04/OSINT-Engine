@@ -32,6 +32,8 @@ class EvidenceItem:
     root_domain: str = ""               # e.g. "reuters.com" (registrable root)
     independence_factor: float = 1.0    # penalises same-domain repetition
     temporal_alignment: float = 1.0     # 0–1; reduced for pre-dating sources
+    evidence_kind: str = "snippet"      # "full_article" | "fact_check" | "snippet" | "headline_only"
+    source_domain: str = ""             # actual publisher domain (e.g. from Google News <source url>)
 
 
 @dataclass

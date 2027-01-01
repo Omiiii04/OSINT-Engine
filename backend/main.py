@@ -39,7 +39,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from config import settings
-from media import article_claim, image_claim
+from media import article_input, image_claim
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -336,6 +336,10 @@ def _format_for_ui(raw: dict, claim: str, claim_type_hint: str = "general") -> d
         "threshold_FALSE": algo_trace.get("threshold_FALSE", 0.25),
         "temporal_mismatch": algo_trace.get("temporal_mismatch", False),
         "echo_chamber_penalty": algo_trace.get("echo_chamber_penalty", False),
+        "quality_gate_passed": algo_trace.get("quality_gate_passed", True),
+        "quality_gate_failures": algo_trace.get("quality_gate_failures", []),
+        "independent_clusters": algo_trace.get("independent_clusters", 0),
+        "article_body_extracted": algo_trace.get("article_body_extracted", False),
     }
 
     return {
@@ -400,6 +404,9 @@ def _build_verdict_tags(
     if is_compound:
         tags.append("Compound claim")
 
+    if trace.get("quality_gate_passed") is False:
+        tags.append("Low source quality")
+
     if verdict == "MISLEADING":
         tags.append("Context missing")
     elif verdict == "CONFLICTING":
@@ -437,14 +444,19 @@ def _build_evidence_graph(sources: List[dict]) -> Dict[str, Any]:
     return {"nodes": nodes, "edges": edges}
 
 
-async def _extract_claim_from_request(body: VerifyRequest) -> str:
+async def _extract_claim_and_context(body: VerifyRequest) -> tuple[str, str]:
     if body.input_type == "image" or body.image_url or body.image_base64:
-        return await image_claim(body.image_base64, body.image_url)
+        return await image_claim(body.image_base64, body.image_url), ""
     if body.input_type == "url":
-        return await article_claim(body.claim.strip())
+        return await article_input(body.claim.strip())
     if body.input_type != "text":
         raise HTTPException(400, "Use text, url or image as input_type.")
-    return body.claim.strip()
+    return body.claim.strip(), ""
+
+
+async def _extract_claim_from_request(body: VerifyRequest) -> str:
+    claim, _ = await _extract_claim_and_context(body)
+    return claim
 
 
 async def _translate(claim: str) -> tuple[str, str]:
@@ -460,9 +472,11 @@ async def _translate(claim: str) -> tuple[str, str]:
     return await asyncio.to_thread(translate_to_en, claim, language), language
 
 
-async def _sync_pipeline(claim: str, claim_type: str) -> dict:
+async def _sync_pipeline(claim: str, claim_type: str, article_context: str = "") -> dict:
     from pipeline.verification import verify
     try:
+        if article_context:
+            return await verify(None, claim, claim_type, article_context=article_context)
         return await verify(None, claim, claim_type)
     except (ImportError, OSError, RuntimeError) as exc:
         raise HTTPException(503, "Verification model unavailable. Check the server model setup.") from exc
@@ -476,7 +490,7 @@ async def v1_verify(body: VerifyRequest, request: Request):
       1. Connect to ws://host/ws/{job_id} for real-time stages
       2. OR poll GET /v1/status/{job_id} every 2s
     """
-    claim = await _extract_claim_from_request(body)
+    claim, article_context = await _extract_claim_and_context(body)
     if not claim:
         raise HTTPException(status_code=400, detail="No claim text could be extracted.")
 
@@ -489,9 +503,13 @@ async def v1_verify(body: VerifyRequest, request: Request):
     if not await set_job_status(job_id, "queued", ttl=3600):
         raise HTTPException(503, unavailable)
     try:
+        task_args = (
+            [job_id, claim, body.claim_type or "general", article_context]
+            if article_context else [job_id, claim, body.claim_type or "general"]
+        )
         await asyncio.to_thread(
             verify_claim_task.apply_async,
-            args=[job_id, claim, body.claim_type or "general"],
+            args=task_args,
             task_id=job_id,
             retry=False,
         )
@@ -615,12 +633,15 @@ class VerifyRequestCompat(VerifyRequest):
 async def verify_compat(body: VerifyRequestCompat):
     """Return the report inline, accepting either claim or legacy text."""
     body.claim = body.claim.strip() or body.text.strip()
-    original = await _extract_claim_from_request(body)
+    original, article_context = await _extract_claim_and_context(body)
     if not original:
         raise HTTPException(400, "No claim text could be extracted.")
 
     claim, language = await _translate(original)
-    raw = await _sync_pipeline(claim, body.claim_type or "general")
+    if article_context:
+        raw = await _sync_pipeline(claim, body.claim_type or "general", article_context=article_context)
+    else:
+        raw = await _sync_pipeline(claim, body.claim_type or "general")
     report = _format_for_ui(raw, original, body.claim_type or "general")
     if language != "en":
         from translator import translate_verdict

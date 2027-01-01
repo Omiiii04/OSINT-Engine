@@ -277,7 +277,8 @@ def test_trace_shows_real_thresholds():
     items = [EvidenceItem("News", "Snippet", "https://" + domain, domain, "SUPPORTING", 0.6)
              for domain in ("news.org", "another.org")]
     verdict, _, _, trace = compute_verdict(aggregate(items), items)
-    assert verdict == "TRUE"
+    assert verdict == "UNVERIFIED"
+    assert "no_tier1_source" in trace["quality_gate_failures"]
     assert trace["threshold_TRUE"] == pytest.approx(0.675)
 
 
